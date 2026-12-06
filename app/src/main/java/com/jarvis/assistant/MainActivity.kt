@@ -2,26 +2,36 @@ package com.jarvis.assistant
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.content.Context
 import android.widget.*
-import org.jsoup.Jsoup
 import java.net.URLEncoder
 import java.util.Locale
-import kotlin.concurrent.thread
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private lateinit var output: TextView
     private lateinit var input: EditText
+    private lateinit var notesBox: LinearLayout
     private lateinit var tts: TextToSpeech
     private var ttsReady = false
     private val speechRequest = 41
+    private val prefs by lazy { getSharedPreferences("jarvis_notes", MODE_PRIVATE) }
+
+    private val bg = 0xFF0B1220.toInt()
+    private val panel = 0xFF172235.toInt()
+    private val accent = 0xFF55B7FF.toInt()
+    private val white = 0xFFF3F7FC.toInt()
+    private val muted = 0xFF9FB0C5.toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,49 +40,112 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun buildUi() {
-        val page = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 28, 24, 20)
-            setBackgroundColor(0xFFF4F6F8.toInt())
+            setPadding(20, 24, 20, 18)
+            setBackgroundColor(bg)
         }
-        val title = TextView(this).apply {
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val heading = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        heading.addView(TextView(this).apply {
             text = "J.A.R.V.I.S."
-            textSize = 28f
-            setTextColor(0xFF102A43.toInt())
-            gravity = Gravity.CENTER
+            textSize = 27f
+            setTextColor(white)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        })
+        heading.addView(TextView(this).apply {
+            text = "PERSONAL ASSISTANT  •  ONLINE"
+            textSize = 10f
+            setTextColor(muted)
+        })
+        top.addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(actionButton("⚙") { showSettings() })
+        root.addView(top)
+
+        val status = TextView(this).apply {
+            text = "● Система готова"
+            textSize = 13f
+            setTextColor(0xFF72D6A0.toInt())
+            setPadding(0, 18, 0, 14)
         }
-        val subtitle = TextView(this).apply {
-            text = "Голосовой помощник • интернет-поиск"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF52606D.toInt())
-        }
+        root.addView(status)
+
+        val commandCard = card()
+        commandCard.addView(TextView(this).apply {
+            text = "КОМАНДА"
+            textSize = 11f
+            setTextColor(muted)
+        })
         input = EditText(this).apply {
-            hint = "Напиши команду или нажми микрофон"
+            hint = "Напиши или продиктуй команду…"
+            setHintTextColor(0xFF71839A.toInt())
+            setTextColor(white)
             textSize = 16f
             minLines = 2
+            maxLines = 4
             setPadding(14, 12, 14, 12)
+            setBackgroundColor(0xFF24344B.toInt())
         }
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val mic = Button(this).apply { text = "🎙 Голос" }
-        val run = Button(this).apply { text = "Выполнить" }
-        buttons.addView(mic, LinearLayout.LayoutParams(0, -2, 1f))
-        buttons.addView(run, LinearLayout.LayoutParams(0, -2, 1f))
+        commandCard.addView(input, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actions.addView(actionButton("🎙 Голос") { startSpeech() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = 6 })
+        actions.addView(actionButton("Выполнить") { executeInput() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = 6 })
+        commandCard.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 })
+        root.addView(commandCard)
+
+        val shortcuts = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        shortcuts.addView(actionButton("YouTube") { openYouTubeSearch(input.text.toString().trim().ifBlank { "популярные видео" }) },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = 4 })
+        shortcuts.addView(actionButton("Заметки") { showNotes() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = 4; rightMargin = 4 })
+        shortcuts.addView(actionButton("Связь") { showConnectivity() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = 4 })
+        root.addView(shortcuts, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10 })
+
+        val resultCard = card()
+        resultCard.addView(TextView(this).apply {
+            text = "ОТВЕТ JARVIS"
+            textSize = 11f
+            setTextColor(muted)
+        })
         output = TextView(this).apply {
-            text = "Готов к работе. Примеры:\n• найди погоду в Астане\n• позвони +77001234567\n• напиши +77001234567 привет\n• прочитай ...\n• перескажи ..."
-            textSize = 16f
-            setTextColor(0xFF243B53.toInt())
-            setPadding(14, 18, 14, 18)
+            text = "Готов к работе.\n\nПримеры:\n• найди новости технологий\n• YouTube найди Minecraft\n• WhatsApp напиши +77001234567 Привет\n• заметка купить продукты\n• прочитай Привет!"
+            textSize = 15f
+            setTextColor(white)
+            setPadding(0, 12, 0, 8)
         }
-        val scroll = ScrollView(this).apply { addView(output) }
-        page.addView(title)
-        page.addView(subtitle)
-        page.addView(input, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 22 })
-        page.addView(buttons)
-        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(page)
-        mic.setOnClickListener { startSpeech() }
-        run.setOnClickListener { handleCommand(input.text.toString().trim()) }
+        resultCard.addView(output)
+        val scroll = ScrollView(this).apply { addView(resultCard) }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = 12 })
+        setContentView(root)
+    }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(16, 15, 16, 15)
+        setBackgroundColor(panel)
+    }
+
+    private fun actionButton(label: String, action: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(white)
+            setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF29415F.toInt()))
+            setOnClickListener { action() }
+        }
+
+    private fun executeInput() {
+        val command = input.text.toString().trim()
+        hideKeyboard()
+        handleCommand(command)
     }
 
     private fun startSpeech() {
@@ -86,10 +159,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_PROMPT, "Скажите команду")
         }
         try { startActivityForResult(intent, speechRequest) }
-        catch (_: Exception) { show("На устройстве не найдено приложение распознавания речи.") }
+        catch (_: Exception) { show("Не найдено приложение распознавания речи.") }
     }
 
-    @Deprecated("Deprecated by Android API; retained for broad device compatibility")
+    @Deprecated("Deprecated by Android API; retained for compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == speechRequest && resultCode == RESULT_OK) {
@@ -106,91 +179,160 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         when {
             lower.startsWith("позвони ") || lower.startsWith("набери ") -> {
                 val number = cmd.substringAfter(' ').replace(" ", "")
-                val uri = Uri.parse("tel:${Uri.encode(number)}")
-                try { startActivity(Intent(Intent.ACTION_DIAL, uri)); show("Открыл набор номера: $number") }
-                catch (_: Exception) { show("Не удалось открыть приложение телефона.") }
+                openIntent(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}")),
+                    "Открыл номеронабиратель. Звонок нужно подтвердить на телефоне.")
             }
-            lower.startsWith("напиши ") || lower.startsWith("отправь смс ") -> {
-                val rest = cmd.substringAfter(' ')
-                val parts = rest.split(" ", limit = 2)
-                if (parts.size < 2) { show("Скажи: «напиши номер текст сообщения»."); return }
-                val number = parts[0]
-                val message = parts[1]
-                val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(number)}"))
-                    .putExtra("sms_body", message)
-                try { startActivity(intent); show("Открыл SMS с подготовленным текстом. Проверь и нажми «Отправить».") }
-                catch (_: Exception) { show("Не удалось открыть приложение SMS.") }
+            lower.startsWith("whatsapp ") || lower.startsWith("ватсап ") ||
+                lower.startsWith("вотсап ") || lower.startsWith("напиши в whatsapp ") ||
+                lower.startsWith("напиши в ватсап ") -> handleWhatsApp(cmd)
+            lower.startsWith("youtube ") || lower.startsWith("ютуб ") ||
+                lower.startsWith("найди видео ") || lower.startsWith("найди на youtube ") -> {
+                val query = cmd.substringAfter(' ').replace(Regex("(?i)^на youtube\\s+"), "")
+                    .replace(Regex("(?i)^видео\\s+"), "").trim()
+                openYouTubeSearch(query)
             }
+            lower.startsWith("заметка ") || lower.startsWith("запиши заметку ") ||
+                lower.startsWith("сохрани заметку ") -> {
+                val note = cmd.substringAfter(' ').replace(Regex("(?i)^заметку\\s+"), "").trim()
+                saveNote(note)
+            }
+            lower == "заметки" || lower == "покажи заметки" -> showNotes()
             lower.startsWith("прочитай ") -> {
                 val text = cmd.substringAfter(' ')
-                show(text)
-                speak(text)
-            }
-            lower.startsWith("перескажи ") || lower.startsWith("сократи ") -> {
-                val text = cmd.substringAfter(' ')
-                val summary = summarize(text)
-                show(summary)
-                speak(summary)
+                show(text); speak(text)
             }
             lower.startsWith("найди ") || lower.startsWith("поищи ") || lower.startsWith("что такое ") -> {
-                val query = cmd.substringAfter(' ')
-                searchWeb(query)
+                searchWeb(cmd.substringAfter(' '))
             }
-            lower.startsWith("открой ") -> {
-                val app = cmd.substringAfter(' ').trim()
-                val url = when {
-                    app.contains("youtube", true) || app.contains("ютуб", true) -> "https://m.youtube.com"
-                    app.contains("telegram", true) || app.contains("телеграм", true) -> "https://t.me"
-                    app.contains("google", true) || app.contains("гугл", true) -> "https://google.com"
-                    else -> "https://www.google.com/search?q=" + enc(app)
-                }
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                show("Открываю: $app")
-            }
+            lower.startsWith("открой ") -> openSite(cmd.substringAfter(' ').trim())
+            lower.startsWith("напиши ") || lower.startsWith("отправь смс ") -> handleSms(cmd)
             else -> {
-                show("Пока не распознал команду. Для поиска скажи «найди ...», для звонка — «позвони номер», для SMS — «напиши номер текст».")
-                speak("Не распознал команду. Попробуй сформулировать иначе.")
+                show("Команда не распознана. Попробуй: «найди …», «YouTube …», «WhatsApp напиши номер текст», «заметка …», «покажи заметки».")
             }
         }
+    }
+
+    private fun handleWhatsApp(cmd: String) {
+        val rest = cmd.replace(Regex("(?i)^(whatsapp|ватсап|вотсап|напиши в whatsapp|напиши в ватсап)\\s*"), "")
+        val parts = rest.trim().split(Regex("\\s+"), limit = 2)
+        if (parts.size < 2) {
+            show("Формат: WhatsApp +77001234567 текст сообщения")
+            return
+        }
+        val phone = parts[0].replace(Regex("[^+0-9]"), "")
+        val message = parts[1]
+        val url = "https://wa.me/${phone.removePrefix("+")}?text=${enc(message)}"
+        openIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url)),
+            "Открываю WhatsApp с подготовленным сообщением. Проверь чат и нажми «Отправить» самостоятельно.")
+    }
+
+    private fun handleSms(cmd: String) {
+        val rest = cmd.substringAfter(' ')
+        val parts = rest.split(" ", limit = 2)
+        if (parts.size < 2) {
+            show("Формат SMS: напиши +77001234567 текст сообщения")
+            return
+        }
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(parts[0])}"))
+            .putExtra("sms_body", parts[1])
+        openIntent(intent, "Открыл SMS с готовым текстом. Проверь и отправь самостоятельно.")
+    }
+
+    private fun openYouTubeSearch(query: String) {
+        val q = query.ifBlank { "популярные видео" }
+        openIntent(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${enc(q)}")),
+            "Ищу видео на YouTube: $q")
+    }
+
+    private fun openSite(app: String) {
+        val url = when {
+            app.contains("youtube", true) || app.contains("ютуб", true) -> "https://youtube.com"
+            app.contains("telegram", true) || app.contains("телеграм", true) -> "https://t.me"
+            app.contains("google", true) || app.contains("гугл", true) -> "https://google.com"
+            app.contains("whatsapp", true) || app.contains("ватсап", true) -> "https://whatsapp.com"
+            else -> "https://www.google.com/search?q=${enc(app)}"
+        }
+        openIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url)), "Открываю: $app")
     }
 
     private fun searchWeb(query: String) {
-        show("Ищу в интернете: $query")
-        thread {
-            try {
-                val url = "https://html.duckduckgo.com/html/?q=" + enc(query)
-                val doc = Jsoup.connect(url).userAgent("Mozilla/5.0").timeout(12000).get()
-                val results = doc.select("a.result__a").take(6)
-                val text = if (results.isEmpty()) {
-                    "Результаты не получены. Открываю поиск в браузере."
-                } else {
-                    results.mapIndexed { i, a -> "${i + 1}. ${a.text()}\n${a.absUrl("href")}" }.joinToString("\n\n")
-                }
-                runOnUiThread {
-                    show(text)
-                    if (results.isEmpty()) {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=${enc(query)}")))
-                    } else speak("Нашёл ${results.size} ссылок. Они показаны на экране.")
-                }
-            } catch (_: Exception) {
-                runOnUiThread {
-                    show("Не удалось получить результаты. Открываю поиск в браузере.")
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=${enc(query)}")))
-                }
-            }
-        }
+        val q = query.ifBlank { "поиск" }
+        openIntent(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=${enc(q)}")),
+            "Открываю поиск: $q")
     }
 
-    private fun summarize(text: String): String {
-        val sentences = text.split(Regex("(?<=[.!?])\\s+")).filter { it.isNotBlank() }
-        if (sentences.size <= 2) return text
-        val words = text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length > 3 }
-        val freq = words.groupingBy { it }.eachCount()
-        return sentences.mapIndexed { i, s ->
-            val score = s.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).sumOf { freq[it] ?: 0 }
-            Triple(i, s, score)
-        }.sortedByDescending { it.third }.take((sentences.size / 3).coerceAtLeast(2))
-            .sortedBy { it.first }.joinToString(" ") { it.second }
+    private fun saveNote(note: String) {
+        if (note.isBlank()) { show("Напиши текст заметки после команды «заметка»."); return }
+        val old = prefs.getString("items", "").orEmpty()
+        val updated = (listOf(note) + old.split("\n").filter { it.isNotBlank() }).take(100)
+        prefs.edit().putString("items", updated.joinToString("\n")).apply()
+        show("Заметка сохранена:\n$note")
+    }
+
+    private fun showNotes() {
+        val notes = prefs.getString("items", "").orEmpty().split("\n").filter { it.isNotBlank() }
+        if (notes.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Заметки")
+                .setMessage("Пока нет сохранённых заметок.")
+                .setPositiveButton("Закрыть", null).show()
+            return
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 4) }
+        notes.forEachIndexed { i, note ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(TextView(this).apply {
+                text = "${i + 1}. $note"; textSize = 15f; setTextColor(0xFF172235.toInt())
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Button(this).apply {
+                text = "×"; isAllCaps = false
+                setOnClickListener {
+                    val newList = notes.toMutableList().also { it.removeAt(i) }
+                    prefs.edit().putString("items", newList.joinToString("\n")).apply()
+                    showNotes()
+                }
+            })
+            list.addView(row)
+        }
+        val scroll = ScrollView(this).apply { addView(list) }
+        AlertDialog.Builder(this).setTitle("Сохранённые заметки")
+            .setView(scroll).setPositiveButton("Готово", null)
+            .setNeutralButton("Удалить все") { _, _ -> prefs.edit().remove("items").apply(); show("Все заметки удалены.") }
+            .show()
+    }
+
+    private fun showConnectivity() {
+        val options = arrayOf("Настройки Wi-Fi и мобильной сети", "Настройки Bluetooth")
+        AlertDialog.Builder(this).setTitle("Подключения")
+            .setItems(options) { _, which ->
+                val intent = if (which == 0) {
+                    if (android.os.Build.VERSION.SDK_INT >= 29)
+                        Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                    else Intent(Settings.ACTION_WIFI_SETTINGS)
+                } else Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                openIntent(intent, "Открыл системные настройки. Переключи параметр там.")
+            }.setNegativeButton("Отмена", null).show()
+    }
+
+    private fun showSettings() {
+        val options = arrayOf("Проверить голосовой ввод", "Настройки синтеза речи", "Настройки приложения")
+        AlertDialog.Builder(this).setTitle("Настройки JARVIS")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> startSpeech()
+                    1 -> openIntent(Intent("com.android.settings.TTS_SETTINGS"), "Открываю настройки голоса.")
+                    2 -> openIntent(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")), "Открываю настройки приложения.")
+                }
+            }.setNegativeButton("Закрыть", null).show()
+    }
+
+    private fun openIntent(intent: Intent, message: String) {
+        try {
+            startActivity(intent)
+            show(message)
+        } catch (_: Exception) {
+            show("Не удалось открыть нужное приложение или системный экран.")
+        }
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
@@ -198,14 +340,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun speak(text: String) {
         if (ttsReady) tts.speak(text.take(3500), TextToSpeech.QUEUE_FLUSH, null, "jarvis-utterance")
     }
+    private fun hideKeyboard() {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(input.windowToken, 0)
+    }
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
-        if (ttsReady) {
-            val result = tts.setLanguage(Locale("ru", "RU"))
-            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED)
-                show("Русский голос TTS не установлен. Установи русский голос в настройках синтеза речи Android.")
-        }
+        if (ttsReady) tts.setLanguage(Locale("ru", "RU"))
     }
 
     override fun onDestroy() {
