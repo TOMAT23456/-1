@@ -1,3 +1,4 @@
+
 name: Build JARVIS APK
 
 on:
@@ -35,6 +36,7 @@ jobs:
           wget -q https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip -O vosk-model.zip
           unzip -q vosk-model.zip
           mv vosk-model-small-ru-0.22 app/src/main/assets/model-android
+          cat /proc/sys/kernel/random/uuid > app/src/main/assets/model-android/uuid
 
       - name: Build APK
         run: gradle assembleDebug
@@ -45,3 +47,4 @@ jobs:
           name: JARVIS-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          
