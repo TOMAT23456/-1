@@ -25,11 +25,12 @@ class WakeWordService : Service() {
 
     private var active = false
     private var awaitingCommand = false
-    private var restartPending = false
+    private var listening = false
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
+
         startForeground(
             NOTIFICATION_ID,
             notification("Скажи «Джарвис»")
@@ -44,8 +45,7 @@ class WakeWordService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             )
 
-            channel.description =
-                "Постоянное уведомление фонового голосового режима"
+            channel.description = "Фоновое голосовое управление"
 
             getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(channel)
@@ -57,7 +57,8 @@ class WakeWordService : Service() {
             this,
             1,
             Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
         )
 
         val stopIntent = PendingIntent.getService(
@@ -65,7 +66,8 @@ class WakeWordService : Service() {
             2,
             Intent(this, WakeWordService::class.java)
                 .setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
         )
 
         val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -81,14 +83,9 @@ class WakeWordService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(
-                Notification.Action.Builder(
-                    android.graphics.drawable.Icon.createWithResource(
-                        this,
-                        android.R.drawable.ic_media_pause
-                    ),
-                    "Остановить",
-                    stopIntent
-                ).build()
+                android.R.drawable.ic_media_pause,
+                "Остановить",
+                stopIntent
             )
 
         return builder.build()
@@ -100,10 +97,10 @@ class WakeWordService : Service() {
     }
 
     private fun startRecognition() {
-        if (!active || restartPending) return
+        if (!active || listening) return
 
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("Нет сервиса распознавания речи")
+            updateNotification("Распознавание речи недоступно")
             stopSelf()
             return
         }
@@ -115,24 +112,35 @@ class WakeWordService : Service() {
                 recognizer?.setRecognitionListener(
                     object : RecognitionListener {
 
-                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onReadyForSpeech(params: Bundle?) {
+                            listening = true
+                        }
+
                         override fun onBeginningOfSpeech() {}
+
                         override fun onRmsChanged(rmsdB: Float) {}
+
                         override fun onBufferReceived(buffer: ByteArray?) {}
+
                         override fun onEndOfSpeech() {}
+
                         override fun onEvent(
                             eventType: Int,
                             params: Bundle?
                         ) {}
+
                         override fun onPartialResults(
                             partialResults: Bundle?
                         ) {}
 
                         override fun onError(error: Int) {
-                            scheduleRestart(1000)
+                            listening = false
+                            scheduleRestart(1200)
                         }
 
                         override fun onResults(results: Bundle?) {
+                            listening = false
+
                             val spoken = results
                                 ?.getStringArrayList(
                                     SpeechRecognizer.RESULTS_RECOGNITION
@@ -144,13 +152,13 @@ class WakeWordService : Service() {
                                 processSpeech(spoken)
                             }
 
-                            scheduleRestart(500)
+                            scheduleRestart(700)
                         }
                     }
                 )
             }
 
-            val intent = Intent(
+            val speechIntent = Intent(
                 RecognizerIntent.ACTION_RECOGNIZE_SPEECH
             ).apply {
                 putExtra(
@@ -179,46 +187,48 @@ class WakeWordService : Service() {
                 )
             }
 
-            recognizer?.startListening(intent)
+            recognizer?.startListening(speechIntent)
 
         } catch (_: Exception) {
+            listening = false
             scheduleRestart(1500)
         }
     }
 
-    private fun scheduleRestart(delayMs: Long) {
-        if (!active || restartPending) return
+    private fun scheduleRestart(delay: Long) {
+        if (!active) return
 
-        restartPending = true
+        handler.removeCallbacks(restartRunnable)
+        handler.postDelayed(restartRunnable, delay)
+    }
 
-        handler.postDelayed({
-            restartPending = false
+    private val restartRunnable = Runnable {
+        if (!active) return@Runnable
 
-            try {
-                recognizer?.cancel()
-            } catch (_: Exception) {
-            }
+        try {
+            recognizer?.cancel()
+        } catch (_: Exception) {
+        }
 
-            startRecognition()
-        }, delayMs)
+        listening = false
+        startRecognition()
     }
 
     private fun processSpeech(raw: String) {
         val text = raw.trim()
-        val lower = text.lowercase(Locale("ru"))
+        val lower = text.lowercase(Locale.ROOT)
 
         if (awaitingCommand) {
             awaitingCommand = false
             runCommand(text)
+            updateNotification("Скажи «Джарвис»")
             return
         }
 
-        val wake = Regex(
-            "(джарвис|jarvis)",
+        val match = Regex(
+            "джарвис|jarvis",
             RegexOption.IGNORE_CASE
-        )
-
-        val match = wake.find(lower) ?: return
+        ).find(lower) ?: return
 
         val command = text
             .substring(match.range.last + 1)
@@ -229,29 +239,27 @@ class WakeWordService : Service() {
             updateNotification("Слушаю команду…")
         } else {
             runCommand(command)
+            updateNotification("Скажи «Джарвис»")
         }
     }
 
     private fun runCommand(command: String) {
-        val lower = command.lowercase(Locale("ru"))
-        val encoded = URLEncoder.encode(command, "UTF-8")
+        val lower = command.lowercase(Locale.ROOT)
 
         val url = when {
             lower.startsWith("youtube ") ||
             lower.startsWith("ютуб ") ||
             lower.startsWith("найди видео ") -> {
+
                 val query = command
                     .replace(
-                        Regex("(?i)^youtube\\s+"),
-                        ""
+                        Regex("(?i)^youtube\\s+"), ""
                     )
                     .replace(
-                        Regex("(?i)^ютуб\\s+"),
-                        ""
+                        Regex("(?i)^ютуб\\s+"), ""
                     )
                     .replace(
-                        Regex("(?i)^найди видео\\s+"),
-                        ""
+                        Regex("(?i)^найди видео\\s+"), ""
                     )
                     .trim()
 
@@ -259,10 +267,11 @@ class WakeWordService : Service() {
                     URLEncoder.encode(query, "UTF-8")
             }
 
-            else -> "https://www.google.com/search?q=$encoded"
+            else -> {
+                "https://www.google.com/search?q=" +
+                    URLEncoder.encode(command, "UTF-8")
+            }
         }
-
-        updateNotification("Выполняю: $command")
 
         try {
             val intent = Intent(
@@ -284,24 +293,7 @@ class WakeWordService : Service() {
     ): Int {
 
         if (intent?.action == ACTION_STOP) {
-            active = false
-            handler.removeCallbacksAndMessages(null)
-
-            try {
-                recognizer?.destroy()
-            } catch (_: Exception) {
-            }
-
-            recognizer = null
-
-            if (Build.VERSION.SDK_INT >= 24) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-
-            stopSelf()
+            stopService()
             return START_NOT_STICKY
         }
 
@@ -309,6 +301,29 @@ class WakeWordService : Service() {
         startRecognition()
 
         return START_STICKY
+    }
+
+    private fun stopService() {
+        active = false
+        handler.removeCallbacksAndMessages(null)
+
+        try {
+            recognizer?.cancel()
+            recognizer?.destroy()
+        } catch (_: Exception) {
+        }
+
+        recognizer = null
+        listening = false
+
+        if (Build.VERSION.SDK_INT >= 24) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+
+        stopSelf()
     }
 
     override fun onDestroy() {
