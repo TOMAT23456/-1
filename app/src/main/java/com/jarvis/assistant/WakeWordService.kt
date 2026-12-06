@@ -1,31 +1,44 @@
 
 package com.jarvis.assistant
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
+import android.speech.RecognitionListener as AndroidRecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 
 class WakeWordService : Service() {
 
-    private var recognizer: SpeechRecognizer? = null
     private val handler = Handler(Looper.getMainLooper())
 
     private var active = false
+    private var loadingModel = false
     private var awaitingCommand = false
-    private var listening = false
+
+    private var model: Model? = null
+    private var voskRecognizer: Recognizer? = null
+    private var speechService: SpeechService? = null
+    private var onlineRecognizer: SpeechRecognizer? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -33,7 +46,7 @@ class WakeWordService : Service() {
 
         startForeground(
             NOTIFICATION_ID,
-            notification("Скажи «Джарвис»")
+            notification("Подготовка офлайн-распознавания...")
         )
     }
 
@@ -96,69 +109,189 @@ class WakeWordService : Service() {
             .notify(NOTIFICATION_ID, notification(message))
     }
 
-    private fun startRecognition() {
-        if (!active || listening) return
+    private fun loadModel() {
+        if (loadingModel || model != null || !active) return
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("Распознавание речи недоступно")
+        loadingModel = true
+        updateNotification("Загружаю русскую офлайн-модель...")
+
+        StorageService.unpack(
+            this,
+            "model-android",
+            "model",
+            { loadedModel ->
+                loadingModel = false
+
+                if (!active) {
+                    loadedModel.close()
+                    return@unpack
+                }
+
+                model = loadedModel
+                startVosk()
+            },
+            { exception ->
+                loadingModel = false
+                updateNotification(
+                    "Ошибка загрузки модели: ${exception.message}"
+                )
+            }
+        )
+    }
+
+    private fun startVosk() {
+        if (!active || awaitingCommand || model == null) return
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            updateNotification("Нет разрешения на микрофон")
             stopSelf()
             return
         }
 
         try {
-            if (recognizer == null) {
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            stopVosk()
 
-                recognizer?.setRecognitionListener(
-                    object : RecognitionListener {
+            voskRecognizer = Recognizer(model, 16000.0f)
+            speechService = SpeechService(voskRecognizer, 16000.0f)
 
-                        override fun onReadyForSpeech(params: Bundle?) {
-                            listening = true
-                        }
+            speechService?.startListening(object : RecognitionListener {
 
-                        override fun onBeginningOfSpeech() {}
+                override fun onPartialResult(hypothesis: String?) {
+                    // Частичные результаты игнорируем,
+                    // чтобы не было ложных срабатываний.
+                }
 
-                        override fun onRmsChanged(rmsdB: Float) {}
+                override fun onResult(hypothesis: String?) {
+                    if (!active || awaitingCommand) return
 
-                        override fun onBufferReceived(buffer: ByteArray?) {}
+                    val recognizedText = extractText(hypothesis)
 
-                        override fun onEndOfSpeech() {}
-
-                        override fun onEvent(
-                            eventType: Int,
-                            params: Bundle?
-                        ) {}
-
-                        override fun onPartialResults(
-                            partialResults: Bundle?
-                        ) {}
-
-                        override fun onError(error: Int) {
-                            listening = false
-                            scheduleRestart(1200)
-                        }
-
-                        override fun onResults(results: Bundle?) {
-                            listening = false
-
-                            val spoken = results
-                                ?.getStringArrayList(
-                                    SpeechRecognizer.RESULTS_RECOGNITION
-                                )
-                                ?.firstOrNull()
-                                .orEmpty()
-
-                            if (spoken.isNotBlank()) {
-                                processSpeech(spoken)
-                            }
-
-                            scheduleRestart(700)
-                        }
+                    if (recognizedText.isNotBlank()) {
+                        checkWakeWord(recognizedText)
                     }
-                )
-            }
+                }
 
-            val speechIntent = Intent(
+                override fun onFinalResult(hypothesis: String?) {
+                    if (!active || awaitingCommand) return
+
+                    val recognizedText = extractText(hypothesis)
+
+                    if (recognizedText.isNotBlank()) {
+                        checkWakeWord(recognizedText)
+                    }
+                }
+
+                override fun onError(exception: Exception?) {
+                    if (!active || awaitingCommand) return
+
+                    updateNotification("Перезапуск офлайн-распознавания...")
+                    scheduleVoskRestart(1500)
+                }
+
+                override fun onTimeout() {
+                    if (active && !awaitingCommand) {
+                        scheduleVoskRestart(500)
+                    }
+                }
+            })
+
+            updateNotification("Скажи «Джарвис»")
+
+        } catch (exception: Exception) {
+            updateNotification(
+                "Ошибка Vosk: ${exception.message}"
+            )
+            scheduleVoskRestart(3000)
+        }
+    }
+
+    private fun extractText(json: String?): String {
+        if (json.isNullOrBlank()) return ""
+
+        return try {
+            JSONObject(json).optString("text", "")
+                .lowercase(Locale.ROOT)
+                .trim()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun checkWakeWord(text: String) {
+        val wakeWord = Regex(
+            "\\b(джарвис|jarvis)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        if (wakeWord.containsMatchIn(text)) {
+            startOnlineCommandRecognition()
+        }
+    }
+
+    private fun startOnlineCommandRecognition() {
+        if (!active || awaitingCommand) return
+
+        awaitingCommand = true
+        stopVosk()
+
+        updateNotification("Джарвис слушает команду...")
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            updateNotification("Онлайн-распознавание недоступно")
+            awaitingCommand = false
+            scheduleVoskRestart(2000)
+            return
+        }
+
+        try {
+            onlineRecognizer =
+                SpeechRecognizer.createSpeechRecognizer(this)
+
+            onlineRecognizer?.setRecognitionListener(
+                object : AndroidRecognitionListener {
+
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        updateNotification("Говори команду...")
+                    }
+
+                    override fun onBeginningOfSpeech() {}
+
+                    override fun onRmsChanged(rmsdB: Float) {}
+
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        updateNotification("Обрабатываю команду...")
+                    }
+
+                    override fun onError(error: Int) {
+                        finishOnlineRecognition(null)
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val command = results
+                            ?.getStringArrayList(
+                                SpeechRecognizer.RESULTS_RECOGNITION
+                            )
+                            ?.firstOrNull()
+
+                        finishOnlineRecognition(command)
+                    }
+
+                    override fun onPartialResults(
+                        partialResults: Bundle?
+                    ) {}
+
+                    override fun onEvent(
+                        eventType: Int,
+                        params: Bundle?
+                    ) {}
+                }
+            )
+
+            val intent = Intent(
                 RecognizerIntent.ACTION_RECOGNIZE_SPEECH
             ).apply {
                 putExtra(
@@ -178,69 +311,68 @@ class WakeWordService : Service() {
                     false
                 )
                 putExtra(
-                    RecognizerIntent.EXTRA_PARTIAL_RESULTS,
-                    false
-                )
-                putExtra(
                     RecognizerIntent.EXTRA_MAX_RESULTS,
                     3
                 )
             }
 
-            recognizer?.startListening(speechIntent)
+            onlineRecognizer?.startListening(intent)
 
         } catch (_: Exception) {
-            listening = false
-            scheduleRestart(1500)
+            finishOnlineRecognition(null)
         }
     }
 
-    private fun scheduleRestart(delay: Long) {
-        if (!active) return
+    private fun finishOnlineRecognition(command: String?) {
+        if (!awaitingCommand) return
 
-        handler.removeCallbacks(restartRunnable)
-        handler.postDelayed(restartRunnable, delay)
-    }
-
-    private val restartRunnable = Runnable {
-        if (!active) return@Runnable
+        awaitingCommand = false
 
         try {
-            recognizer?.cancel()
+            onlineRecognizer?.cancel()
+            onlineRecognizer?.destroy()
         } catch (_: Exception) {
         }
 
-        listening = false
-        startRecognition()
+        onlineRecognizer = null
+
+        if (!command.isNullOrBlank()) {
+            runCommand(command.trim())
+        } else {
+            updateNotification("Команда не распознана")
+        }
+
+        scheduleVoskRestart(1200)
     }
 
-    private fun processSpeech(raw: String) {
-        val text = raw.trim()
-        val lower = text.lowercase(Locale.ROOT)
+    private fun scheduleVoskRestart(delay: Long) {
+        if (!active) return
 
-        if (awaitingCommand) {
-            awaitingCommand = false
-            runCommand(text)
-            updateNotification("Скажи «Джарвис»")
-            return
+        handler.removeCallbacks(voskRestartRunnable)
+        handler.postDelayed(voskRestartRunnable, delay)
+    }
+
+    private val voskRestartRunnable = Runnable {
+        if (active && !awaitingCommand) {
+            startVosk()
+        }
+    }
+
+    private fun stopVosk() {
+        try {
+            speechService?.cancel()
+            speechService?.shutdown()
+        } catch (_: Exception) {
         }
 
-        val match = Regex(
-            "джарвис|jarvis",
-            RegexOption.IGNORE_CASE
-        ).find(lower) ?: return
+        speechService = null
 
-        val command = text
-            .substring(match.range.last + 1)
-            .trim(' ', ',', '.', '!', '?')
-
-        if (command.isBlank()) {
-            awaitingCommand = true
-            updateNotification("Слушаю команду…")
-        } else {
-            runCommand(command)
-            updateNotification("Скажи «Джарвис»")
+        try {
+            voskRecognizer?.close()
+        } catch (_: Exception) {
         }
+
+        voskRecognizer = null
     }
 
     private fun runCommand(command: String) {
@@ -252,15 +384,9 @@ class WakeWordService : Service() {
             lower.startsWith("найди видео ") -> {
 
                 val query = command
-                    .replace(
-                        Regex("(?i)^youtube\\s+"), ""
-                    )
-                    .replace(
-                        Regex("(?i)^ютуб\\s+"), ""
-                    )
-                    .replace(
-                        Regex("(?i)^найди видео\\s+"), ""
-                    )
+                    .replace(Regex("(?i)^youtube\\s+"), "")
+                    .replace(Regex("(?i)^ютуб\\s+"), "")
+                    .replace(Regex("(?i)^найди видео\\s+"), "")
                     .trim()
 
                 "https://www.youtube.com/results?search_query=" +
@@ -280,6 +406,7 @@ class WakeWordService : Service() {
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
             startActivity(intent)
+            updateNotification("Скажи «Джарвис»")
 
         } catch (_: Exception) {
             updateNotification("Не удалось открыть результат")
@@ -298,23 +425,38 @@ class WakeWordService : Service() {
         }
 
         active = true
-        startRecognition()
+
+        if (model != null) {
+            startVosk()
+        } else {
+            loadModel()
+        }
 
         return START_STICKY
     }
 
     private fun stopService() {
         active = false
+        awaitingCommand = false
+
         handler.removeCallbacksAndMessages(null)
 
         try {
-            recognizer?.cancel()
-            recognizer?.destroy()
+            onlineRecognizer?.cancel()
+            onlineRecognizer?.destroy()
         } catch (_: Exception) {
         }
 
-        recognizer = null
-        listening = false
+        onlineRecognizer = null
+
+        stopVosk()
+
+        try {
+            model?.close()
+        } catch (_: Exception) {
+        }
+
+        model = null
 
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -331,12 +473,21 @@ class WakeWordService : Service() {
         handler.removeCallbacksAndMessages(null)
 
         try {
-            recognizer?.cancel()
-            recognizer?.destroy()
+            onlineRecognizer?.cancel()
+            onlineRecognizer?.destroy()
         } catch (_: Exception) {
         }
 
-        recognizer = null
+        onlineRecognizer = null
+        stopVosk()
+
+        try {
+            model?.close()
+        } catch (_: Exception) {
+        }
+
+        model = null
+
         super.onDestroy()
     }
 
